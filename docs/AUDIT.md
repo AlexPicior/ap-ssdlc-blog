@@ -14,6 +14,7 @@ ticket**.
 | **Actions runs** | every workflow run: trigger, actor, commit SHA, logs, timestamps | who = `github-actions` or the PAT owner; when = run time |
 | **Commit status `agent-review`** | the fresh-context review verdict on the PR head SHA | who set it, when, success/failure |
 | **Deployment log** (environment `github-pages`) | each production deploy and the person who approved it | who = the named approver (the human gate) |
+| **Budget log issue** + `Budget` run summaries | every cap change, and the estimated spend vs. cap on each check | who changed the cap, old → new, when; spend per run |
 
 GitHub retains these; nobody on the team can quietly rewrite them.
 
@@ -36,7 +37,10 @@ The harness lets a human decide only three things. Each leaves a record:
 
 1. **Deploy to production** — the approval on the `github-pages` environment
    (deployment log).
-2. **Spend above the cap** — recorded when the cost cap triggers (M2).
+2. **Spend above the cap** — raising `BUDGET_CAP` with `set-budget.ps1`.
+   Each change is a comment on the pinned "Budget log" issue (who, old → new
+   value, when), marked "Human decision: spend above the cap". Buying Kiro
+   add-on credits is the same decision at the provider level.
 3. **Destructive changes to data** — none in this project; the agent token
    cannot force-push or delete branches (branch ruleset), and posts are never
    deleted by repair (`.kiro/steering/repair.md`).

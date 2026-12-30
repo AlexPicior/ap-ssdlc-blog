@@ -35,6 +35,21 @@ that label is on it. Remove the label to let it merge once checks pass.
 - **`incident`** — something failed on the live site or in the build. Add
   the **`kiro`** label to an incident issue to start an automatic repair.
   If you don't, the weekly maintenance task picks it up on Monday.
+- **`over-budget`** — this month's agent spend passed the cost cap. Agent
+  work on the issue is paused and PRs can't merge. To continue, raise the
+  cap (that's your "spend above the cap" decision), then add `kiro` again.
+- **`budget-log`** — the pinned "Budget log" issue, where every change to
+  the cap is recorded.
+
+## Cost cap
+
+Agent work stops at a monthly credit cap you set. Two numbers control it,
+both stored as repository variables: the cap (`BUDGET_CAP`) and the
+estimated credits per agent task (`CREDITS_PER_TASK`). Change them with
+`set-budget.ps1` from the project folder, for example `.\set-budget.ps1 -Cap 400`,
+or check the current spend with `.\set-budget.ps1 status`. The real usage is
+on your Kiro account page; the repo's number is an estimate. Kiro itself
+pauses all work when your plan credits run out.
 
 ## Where things live
 
