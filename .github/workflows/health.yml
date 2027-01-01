@@ -22,6 +22,31 @@ jobs:
         uses: actions/checkout@v7
 
       # --- Hard checks: fail the job if any fails. ---
+      # A Health failure makes the Repair workflow open an `incident` issue.
+
+      - name: Set up Node from .nvmrc
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      # New advisories are published all the time, so a dependency that was
+      # clean at merge can become vulnerable later. Audit the lockfile daily.
+      - name: Vulnerable dependencies
+        run: npm audit --package-lock-only --audit-level=moderate
+
+      # GitHub manages the Pages certificate, but check it anyway: fail if it
+      # is invalid or expires within 14 days.
+      - name: TLS certificate
+        run: |
+          set -euo pipefail
+          HOST="alexpicior.github.io"
+          CERT="$(echo | openssl s_client -servername "$HOST" -connect "$HOST:443" -verify_return_error 2>/dev/null \
+            | openssl x509)"
+          echo "$CERT" | openssl x509 -noout -subject -issuer -enddate
+          if ! echo "$CERT" | openssl x509 -noout -checkend $((14 * 24 * 3600)); then
+            echo "Certificate for $HOST expires within 14 days." >&2
+            exit 1
+          fi
 
       - name: Key URLs return 200
         run: |
