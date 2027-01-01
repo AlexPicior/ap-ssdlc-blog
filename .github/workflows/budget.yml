@@ -1,0 +1,173 @@
+name: Budget
+
+# Cost cap. Estimates this month's agent spend and stops agent work once it
+# passes the cap that Alex sets.
+#
+#   estimated spend = (agent tasks this month) x CREDITS_PER_TASK
+#   agent tasks     = issues created this month that were handed to Kiro
+#                     (labels kiro, post, change or over-budget)
+#                   + review verdicts posted this month (REVIEW: ...)
+#
+# The cap and the per-task estimate are repository variables, BUDGET_CAP and
+# CREDITS_PER_TASK. Only a repo admin can change them; the agent's token
+# cannot. Change them with set-budget.ps1, which also logs the change.
+#
+# Over the cap:
+#   - every open PR gets the `budget` status = failure, so nothing merges
+#     (`budget` is a required check on main);
+#   - an issue that tries to start Kiro loses its `kiro` label and gets
+#     `over-budget` plus a comment.
+# Kiro's own plan limit is the hard backstop: it pauses all usage when the
+# plan credits run out, and extra credits can only be bought by hand.
+
+on:
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+  pull_request:
+    types: [opened, reopened, synchronize]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: budget
+  cancel-in-progress: false
+
+jobs:
+  budget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Only react to events that can start or finish agent work.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'issues' && github.event.label.name == 'kiro') ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request == null &&
+       contains(github.event.comment.body, '/kiro'))
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      CAP: ${{ vars.BUDGET_CAP }}
+      PER_TASK: ${{ vars.CREDITS_PER_TASK }}
+    steps:
+      - name: Estimate this month's agent spend
+        id: spend
+        run: |
+          set -euo pipefail
+
+          # Fail closed: without a cap, the required `budget` check never
+          # turns green and nothing merges.
+          if ! [[ "$CAP" =~ ^[0-9]+$ && "$PER_TASK" =~ ^[0-9]+$ ]]; then
+            echo "BUDGET_CAP and CREDITS_PER_TASK must be set as whole numbers." >&2
+            exit 1
+          fi
+
+          MONTH="$(date -u +%Y-%m-01T00:00:00Z)"
+          OWNER="${REPO%%/*}"
+
+          TASKS=$(gh api --paginate "repos/$REPO/issues?state=all&since=$MONTH&per_page=100" \
+            --jq ".[] | select(.pull_request == null)
+                      | select(.created_at >= \"$MONTH\")
+                      | select([.labels[].name] | any(. == \"kiro\" or . == \"post\" or . == \"change\" or . == \"over-budget\"))
+                      | .number" | wc -l)
+
+          REVIEWS=$(gh api --paginate "repos/$REPO/issues/comments?since=$MONTH&per_page=100" \
+            --jq ".[] | select(.created_at >= \"$MONTH\")
+                      | select(.user.login == \"$OWNER\")
+                      | select(.body | test(\"REVIEW: (APPROVED|CHANGES REQUESTED)\"))
+                      | .id" | wc -l)
+
+          TASKS=$((TASKS)); REVIEWS=$((REVIEWS))
+          SPENT=$(( (TASKS + REVIEWS) * PER_TASK ))
+          if [ "$SPENT" -gt "$CAP" ]; then OVER=true; else OVER=false; fi
+
+          {
+            echo "tasks=$TASKS"
+            echo "reviews=$REVIEWS"
+            echo "spent=$SPENT"
+            echo "over=$OVER"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Budget"
+            echo "| Month from | Agent tasks | Reviews | Credits/task | Estimated spend | Cap | Over cap |"
+            echo "|---|---|---|---|---|---|---|"
+            echo "| $MONTH | $TASKS | $REVIEWS | $PER_TASK | $SPENT | $CAP | $OVER |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "estimated spend $SPENT / cap $CAP (tasks=$TASKS reviews=$REVIEWS x $PER_TASK) over=$OVER"
+
+      - name: Enforce the cap
+        env:
+          EVENT: ${{ github.event_name }}
+          SPENT: ${{ steps.spend.outputs.spent }}
+          OVER: ${{ steps.spend.outputs.over }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+
+          if [ "$OVER" = "true" ]; then
+            STATE=failure
+            DESC="Over the cap: ~$SPENT of $CAP credits this month"
+          else
+            STATE=success
+            DESC="Within the cap: ~$SPENT of $CAP credits this month"
+          fi
+
+          set_status() {
+            gh api --method POST "repos/$REPO/statuses/$1" \
+              -f state="$STATE" -f context=budget -f description="$DESC" >/dev/null
+            echo "budget=$STATE on $1"
+          }
+
+          pause_issue() {
+            local n="$1"
+            gh issue edit "$n" --repo "$REPO" --remove-label kiro >/dev/null 2>&1 || true
+            gh issue edit "$n" --repo "$REPO" --add-label over-budget >/dev/null
+            gh issue comment "$n" --repo "$REPO" --body \
+              "Budget cap reached: about $SPENT of $CAP credits used this month. Agent work on this issue is paused and the \`kiro\` label was removed.
+          Raising the cap is a human decision (spend above the cap). After raising it with \`set-budget.ps1\`, add the \`kiro\` label again to restart."
+            echo "Paused issue #$n."
+          }
+
+          case "$EVENT" in
+            pull_request)
+              if [ "$PR_HEAD_REPO" != "$REPO" ]; then
+                echo "Fork PR: no status written (forks never auto-merge)."
+                exit 0
+              fi
+              set_status "$PR_SHA"
+              ;;
+
+            issues|issue_comment)
+              if [ "$OVER" = "true" ]; then
+                pause_issue "$ISSUE"
+              else
+                echo "Within the cap; issue #$ISSUE may proceed."
+              fi
+              ;;
+
+            workflow_dispatch)
+              # Recheck after the cap or estimate changes.
+              for sha in $(gh pr list --repo "$REPO" --state open --json headRefOid,headRepository,isCrossRepository \
+                             --jq '.[] | select(.isCrossRepository == false) | .headRefOid'); do
+                set_status "$sha"
+              done
+              if [ "$OVER" = "false" ]; then
+                for n in $(gh issue list --repo "$REPO" --state open --label over-budget --json number --jq '.[].number'); do
+                  gh issue edit "$n" --repo "$REPO" --remove-label over-budget >/dev/null
+                  gh issue comment "$n" --repo "$REPO" --body \
+                    "Budget available again: about $SPENT of $CAP credits used this month. Add the \`kiro\` label to restart agent work."
+                  echo "Released issue #$n."
+                done
+              fi
+              ;;
+          esac
