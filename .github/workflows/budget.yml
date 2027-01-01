@@ -43,14 +43,18 @@ jobs:
   budget:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Only react to events that can start or finish agent work.
+    # Only react to events that can start or finish agent work. For comments,
+    # only a human "/kiro" command counts: Kiro's own replies contain the text
+    # "Comment /kiro any time", so bot and app comments are ignored.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'pull_request' ||
       (github.event_name == 'issues' && github.event.label.name == 'kiro') ||
       (github.event_name == 'issue_comment' &&
        github.event.issue.pull_request == null &&
-       contains(github.event.comment.body, '/kiro'))
+       startsWith(github.event.comment.body, '/kiro') &&
+       github.event.comment.user.type != 'Bot' &&
+       github.event.comment.performed_via_github_app == null)
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -130,6 +134,11 @@ jobs:
 
           pause_issue() {
             local n="$1"
+            if gh issue view "$n" --repo "$REPO" --json labels --jq '.labels[].name' | grep -qx over-budget; then
+              gh issue edit "$n" --repo "$REPO" --remove-label kiro >/dev/null 2>&1 || true
+              echo "Issue #$n is already paused."
+              return
+            fi
             gh issue edit "$n" --repo "$REPO" --remove-label kiro >/dev/null 2>&1 || true
             gh issue edit "$n" --repo "$REPO" --add-label over-budget >/dev/null
             gh issue comment "$n" --repo "$REPO" --body \
